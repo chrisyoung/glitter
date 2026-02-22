@@ -1,0 +1,799 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Glitter – Stochastic Glint NDF</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    html, body { width: 100%; height: 100%; overflow: hidden; background: #000; }
+    canvas { display: block; width: 100%; height: 100%; }
+    #info {
+      position: absolute; top: 12px; left: 12px;
+      color: #ccc; font: 13px/1.5 system-ui, sans-serif;
+      pointer-events: none; text-shadow: 0 1px 3px #000;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="c"></canvas>
+  <div id="info">
+    Click &amp; drag — x: glint density &nbsp; y: roughness<br>
+    Microfacet roughness: 0.01 &nbsp; Pixel filter: 0.7<br>
+    ✨ Pixies: <span style="color:#ffb84d">gold</span> · <span style="color:#4d99ff">blue</span> · <span style="color:#e64db3">magenta</span><br>
+    <span style="color:#ffb84d">1</span> / <span style="color:#4d99ff">2</span> / <span style="color:#e64db3">3</span>: ride pixie &nbsp; 0/Esc: orbit &nbsp; S: screenshot
+  </div>
+  <script>
+    /* ── WebGL2 bootstrap with Shadertoy-compatible uniforms ── */
+    const canvas = document.getElementById('c');
+    const gl = canvas.getContext('webgl2', { antialias: false });
+    if (!gl) { document.body.textContent = 'WebGL 2 is required.'; throw ''; }
+
+    /* ── Shader sources ── */
+    const VS = `#version 300 es
+      in vec2 a_pos;
+      void main() { gl_Position = vec4(a_pos, 0, 1); }
+    `;
+
+    const FS = `#version 300 es
+      precision highp float;
+
+      uniform vec3  iResolution;
+      uniform float iTime;
+      uniform vec4  iMouse;
+      uniform int   iCameraMode;  // 0 = orbit, 1/2/3 = ride pixie
+      uniform float iTransition;  // 0.0 = orbit, 1.0 = flythrough
+
+      out vec4 outColor;
+
+      // ─── Glint shader ───────────────────────────────────────────
+
+      const float microfacet_roughness = 0.01;
+      const float pixel_filter_size    = 0.7;
+      const float pi = 3.14159265358979;
+
+      vec2 lambert(vec3 v) {
+          return v.xy / sqrt(1.0 + v.z);
+      }
+
+      vec3 ndf_to_disk_ggx(vec3 v, float alpha) {
+          vec3 hemi = vec3(v.xy / alpha, v.z);
+          float denom = dot(hemi, hemi);
+          vec2 v_disk = lambert(normalize(hemi)) * 0.5 + 0.5;
+          float jacobian_determinant = 1.0 / (alpha * alpha * denom * denom);
+          return vec3(v_disk, jacobian_determinant);
+      }
+
+      mat2 inv_quadratic(mat2 M) {
+          float D = determinant(M);
+          float A = dot(M[0] / D, M[0] / D);
+          float B = -dot(M[0] / D, M[1] / D);
+          float C = dot(M[1] / D, M[1] / D);
+          return mat2(C, B, B, A);
+      }
+
+      mat2 uv_ellipsoid(mat2 uv_J) {
+          mat2 Q = inv_quadratic(transpose(uv_J));
+          float tr = 0.5 * (Q[0][0] + Q[1][1]);
+          float  D = sqrt(max(0.0, tr * tr - determinant(Q)));
+          float l1 = tr - D;
+          float l2 = tr + D;
+          vec2 v1 = vec2(l1 - Q[1][1], Q[0][1]);
+          vec2 v2 = vec2(Q[1][0], l2 - Q[0][0]);
+          vec2 n = 1.0 / sqrt(vec2(l1, l2));
+          return mat2(normalize(v1) * n.x, normalize(v2) * n.y);
+      }
+
+      float QueryLod(mat2 uv_J, float filter_size) {
+          float s0 = length(uv_J[0]), s1 = length(uv_J[1]);
+          return log2(max(s0, s1) * filter_size) + pow(2.0, filter_size);
+      }
+
+      uvec2 shuffle(uvec2 v) {
+          v = v * 1664525u + 1013904223u;
+          v.x += v.y * 1664525u;
+          v.y += v.x * 1664525u;
+          v = v ^ (v >> uvec2(16u));
+          v.x += v.y * 1664525u;
+          v.y += v.x * 1664525u;
+          v = v ^ (v >> uvec2(16u));
+          return v;
+      }
+
+      vec2 rand(uvec2 v) {
+          return vec2(shuffle(v)) * pow(0.5, 32.0);
+      }
+
+      float normal(mat2 cov, vec2 x) {
+          return exp(-0.5 * dot(x, inverse(cov) * x)) / (sqrt(determinant(cov)) * 2.0 * pi);
+      }
+
+      vec2 Rand2D(vec2 x, vec2 y, float l, uint i) {
+          uvec2 ux = floatBitsToUint(x), uy = floatBitsToUint(y);
+          uint ul = floatBitsToUint(l);
+          return rand((ux >> 16u | ux << 16u) ^ uy ^ ul ^ (i * 0x124u));
+      }
+
+      float Rand1D(vec2 x, vec2 y, float l, uint i) {
+          return Rand2D(x, y, l, i).x;
+      }
+
+      float erf(float x) {
+          float e = exp(-x * x);
+          return sign(x) * 2.0 * sqrt((1.0 - e) / pi) *
+                 (sqrt(pi) * 0.5 + 31.0 / 200.0 * e - 341.0 / 8000.0 * e * e);
+      }
+
+      float cdf(float x, float mu, float sigma) {
+          return 0.5 + 0.5 * erf((x - mu) / (sigma * sqrt(2.0)));
+      }
+
+      float integrate_interval(float x, float size, float mu, float stdev,
+                               float lower_limit, float upper_limit) {
+          return cdf(min(x + size, upper_limit), mu, stdev) -
+                 cdf(max(x - size, lower_limit), mu, stdev);
+      }
+
+      float integrate_box(vec2 x, vec2 size, vec2 mu, mat2 sigma,
+                          vec2 lower_limit, vec2 upper_limit) {
+          return
+              integrate_interval(x.x, size.x, mu.x, sqrt(sigma[0][0]),
+                                 lower_limit.x, upper_limit.x) *
+              integrate_interval(x.y, size.y, mu.y, sqrt(sigma[1][1]),
+                                 lower_limit.y, upper_limit.y);
+      }
+
+      float compensation(vec2 x_a, mat2 sigma_a, float res_a) {
+          float containing =
+              integrate_box(vec2(0.5), vec2(0.5), x_a, sigma_a, vec2(0.0), vec2(1.0));
+          float explicitly_evaluated =
+              integrate_box(round(x_a * res_a) / res_a, vec2(1.0 / res_a),
+                            x_a, sigma_a, vec2(0.0), vec2(1.0));
+          return containing - explicitly_evaluated;
+      }
+
+      float ndf(vec3 h, float alpha, float glint_alpha, vec2 uv,
+                mat2 uv_J, float N, float filter_size) {
+
+          float res = sqrt(N);
+          vec2 x_s = uv;
+          vec3 x_a_and_d = ndf_to_disk_ggx(h, alpha);
+          vec2 x_a = x_a_and_d.xy;
+          float d = x_a_and_d.z;
+
+          float lambda = QueryLod(res * uv_J, filter_size);
+
+          float D_filter = 0.0;
+
+          for (float m = 0.0; m < 2.0; m += 1.0) {
+              float l = floor(lambda) + m;
+
+              float w_lambda = 1.0 - abs(lambda - l);
+              float res_s = res * pow(2.0, -l);
+              float res_a = pow(2.0, l);
+
+              mat2 uv_J2 = filter_size * uv_J;
+              mat2 sigma_s = uv_J2 * transpose(uv_J2);
+
+              mat2 sigma_a = d * pow(glint_alpha, 2.0) * mat2(1.0, 0.0, 0.0, 1.0);
+
+              vec2 base_i_a = clamp(round(x_a * res_a), 1.0, res_a - 1.0);
+              for (int j_a = 0; j_a < 4; ++j_a) {
+                  vec2 i_a = base_i_a + vec2(ivec2(j_a, j_a / 2) % 2) - 0.5;
+
+                  vec2 base_i_s = round(x_s * res_s);
+                  for (int j_s = 0; j_s < 4; ++j_s) {
+                      vec2 i_s = base_i_s + vec2(ivec2(j_s, j_s / 2) % 2) - 0.5;
+                      // Wrap cell index for hashing so torus UV seams are seamless
+                      vec2 i_s_w = mod(i_s, res_s);
+
+                      vec2 g_s = (i_s + Rand2D(i_s_w, i_a, l, 1u) - 0.5) / res_s;
+                      vec2 g_a = (i_a + Rand2D(i_s_w, i_a, l, 2u) - 0.5) / res_a;
+
+                      float r = Rand1D(i_s_w, i_a, l, 4u);
+                      float roulette = smoothstep(max(0.0, r - 0.1),
+                                                  min(1.0, r + 0.1), w_lambda);
+
+                      D_filter += roulette *
+                                  normal(sigma_a, x_a - g_a) *
+                                  normal(sigma_s, x_s - g_s) / N;
+                  }
+              }
+              D_filter += w_lambda * compensation(x_a, sigma_a, res_a);
+          }
+
+          return D_filter * d / pi;
+      }
+
+      // ─── Torus ray-intersection (Inigo Quilez) ─────────────────
+
+      float iTorus(in vec3 ro, in vec3 rd, in vec2 tor) {
+          float po = 1.0;
+          float Ra2 = tor.x * tor.x;
+          float ra2 = tor.y * tor.y;
+          float m = dot(ro, ro);
+          float n = dot(ro, rd);
+
+          {
+              float h = n * n - m + (tor.x + tor.y) * (tor.x + tor.y);
+              if (h < 0.0) return -1.0;
+          }
+
+          float k  = (m - ra2 - Ra2) / 2.0;
+          float k3 = n;
+          float k2 = n * n + Ra2 * rd.z * rd.z + k;
+          float k1 = k * n + Ra2 * ro.z * rd.z;
+          float k0 = k * k + Ra2 * ro.z * ro.z - Ra2 * ra2;
+
+          if (abs(k3 * (k3 * k3 - k2) + k1) < 0.01) {
+              po = -1.0;
+              float tmp = k1; k1 = k3; k3 = tmp;
+              k0 = 1.0 / k0;
+              k1 = k1 * k0;
+              k2 = k2 * k0;
+              k3 = k3 * k0;
+          }
+
+          float c2 = 2.0 * k2 - 3.0 * k3 * k3;
+          float c1 = k3 * (k3 * k3 - k2) + k1;
+          float c0 = k3 * (k3 * (-3.0 * k3 * k3 + 4.0 * k2) - 8.0 * k1) + 4.0 * k0;
+
+          c2 /= 3.0;
+          c1 *= 2.0;
+          c0 /= 3.0;
+
+          float Q = c2 * c2 + c0;
+          float R = 3.0 * c0 * c2 - c2 * c2 * c2 - c1 * c1;
+
+          float h = R * R - Q * Q * Q;
+          float z = 0.0;
+          if (h < 0.0) {
+              float sQ = sqrt(Q);
+              z = 2.0 * sQ * cos(acos(R / (sQ * Q)) / 3.0);
+          } else {
+              float sQ = pow(sqrt(h) + abs(R), 1.0 / 3.0);
+              z = sign(R) * abs(sQ + Q / sQ);
+          }
+          z = c2 - z;
+
+          float d1 = z - 3.0 * c2;
+          float d2 = z * z - 3.0 * c0;
+          if (abs(d1) < 1.0e-4) {
+              if (d2 < 0.0) return -1.0;
+              d2 = sqrt(d2);
+          } else {
+              if (d1 < 0.0) return -1.0;
+              d1 = sqrt(d1 / 2.0);
+              d2 = c1 / d1;
+          }
+
+          float result = 1e20;
+
+          h = d1 * d1 - z + d2;
+          if (h > 0.0) {
+              h = sqrt(h);
+              float t1 = -d1 - h - k3; t1 = (po < 0.0) ? 2.0 / t1 : t1;
+              float t2 = -d1 + h - k3; t2 = (po < 0.0) ? 2.0 / t2 : t2;
+              if (t1 > 0.0) result = t1;
+              if (t2 > 0.0) result = min(result, t2);
+          }
+
+          h = d1 * d1 - z - d2;
+          if (h > 0.0) {
+              h = sqrt(h);
+              float t1 = d1 - h - k3; t1 = (po < 0.0) ? 2.0 / t1 : t1;
+              float t2 = d1 + h - k3; t2 = (po < 0.0) ? 2.0 / t2 : t2;
+              if (t1 > 0.0) result = min(result, t1);
+              if (t2 > 0.0) result = min(result, t2);
+          }
+
+          return result;
+      }
+
+      vec3 nTorus(in vec3 pos, vec2 tor) {
+          return normalize(
+              pos * (dot(pos, pos) - tor.y * tor.y - tor.x * tor.x * vec3(1, 1, -1)));
+      }
+
+      mat3 torusFrame(in vec3 pos, vec2 tor) {
+          vec3 n  = nTorus(pos.xzy, tor).xzy;
+          vec3 t1 = normalize(vec3(pos.z, 0.0, -pos.x));
+          vec3 t2 = normalize(cross(n, t1));
+          return mat3(t1, t2, n);
+      }
+
+      // ─── Smith GGX masking ─────────────────────────────────────
+
+      float G1_GGX(vec3 n, vec3 h, vec3 v, float alpha) {
+          float ndotv = dot(n, v);
+          if (ndotv < 0.0) return 0.0;
+          float ndotv_sq = ndotv * ndotv;
+          float tan_theta_sq = (1.0 - ndotv_sq) / ndotv_sq;
+          float Gamma = -0.5 + 0.5 * sqrt(1.0 + alpha * alpha * tan_theta_sq);
+          return 1.0 / (1.0 + Gamma);
+      }
+
+      float G_GGX(vec3 n, vec3 h, vec3 light_in, vec3 light_out, float alpha) {
+          return G1_GGX(n, h, light_in, alpha) * G1_GGX(n, h, light_out, alpha);
+      }
+
+      // ─── Pixie helpers ─────────────────────────────────────────
+
+      // Organic fluttering path that threads through the torus hole.
+      // The pixie traces a poloidal loop: it orbits toroidally (around
+      // the ring) while also looping poloidally (up-and-over then
+      // down-through-the-hole) so it weaves in and out of the donut.
+      vec3 pixiePos(float t, float speed, float phase, float radius, float height) {
+          // toroidal angle (around the ring)
+          float theta = t * speed + phase;
+          // poloidal angle (through the hole and back over the top)
+          // runs faster than toroidal so it threads multiple times per orbit
+          float phi = t * speed * 2.5 + phase * 1.7;
+
+          // Major radius of torus is 1.0, tube is 0.4
+          // Pixie path: a circle in the poloidal plane, offset from torus center
+          float poloidal_r = 0.85; // how far from the tube center the pixie flies
+          float cx = (1.0 + poloidal_r * cos(phi)) * cos(theta);
+          float cz = (1.0 + poloidal_r * cos(phi)) * sin(theta);
+          float cy = poloidal_r * sin(phi);
+
+          // Add flutter wobble for organic feel
+          float flutter = t * speed * 4.3 + phase * 2.0;
+          cx += sin(flutter) * 0.06;
+          cy += cos(flutter * 1.3 + 0.5) * 0.05;
+          cz += cos(flutter * 0.9) * 0.04;
+
+          return vec3(cx, cy, cz);
+      }
+
+      // Soft glowing sprite: returns additive color for a pixie at pWorld
+      // seen from ray (ro, rd). Also adds a little halo + sparkle.
+      vec3 pixieGlow(vec3 ro, vec3 rd, vec3 pWorld, vec3 color, float t) {
+          // closest approach of ray to point
+          vec3 op = pWorld - ro;
+          float b = dot(op, rd);
+          if (b < 0.0) return vec3(0.0); // behind camera
+          vec3 closest = ro + rd * b;
+          float dist = length(closest - pWorld);
+
+          // core glow
+          float glow = 0.0015 / (dist * dist + 0.0004);
+          // soft halo
+          glow += 0.006 / (dist * dist + 0.008);
+          // twinkle
+          float twinkle = 0.6 + 0.4 * sin(t * 12.0 + pWorld.x * 50.0);
+          glow *= twinkle;
+
+          return color * glow;
+      }
+
+      // Tiny dust trail motes behind a pixie
+      vec3 pixieDust(vec3 ro, vec3 rd, vec3 pNow, vec3 pPrev, vec3 color, float t) {
+          vec3 dust = vec3(0.0);
+          for (int k = 1; k <= 6; k++) {
+              float fk = float(k) / 6.0;
+              vec3 motePos = mix(pNow, pPrev, fk);
+              // jitter each mote slightly
+              float jt = t * 5.0 + float(k) * 1.7;
+              motePos += 0.03 * vec3(sin(jt), cos(jt * 1.3), sin(jt * 0.7));
+              vec3 op = motePos - ro;
+              float b = dot(op, rd);
+              if (b < 0.0) continue;
+              float dist = length(ro + rd * b - motePos);
+              float fade = (1.0 - fk) * (0.5 + 0.5 * sin(t * 8.0 + float(k) * 2.0));
+              dust += color * fade * 0.0004 / (dist * dist + 0.001);
+          }
+          return dust;
+      }
+
+      // ─── Thin-film iridescent Fresnel ────────────────────────
+
+      // Attempt to map a wavelength in [380,780] nm to a visible sRGB color.
+      // Attempt a simplified CIE fit.
+      vec3 wavelengthToRGB(float lambda) {
+          float t;
+          vec3 rgb = vec3(0.0);
+          // red
+          if (lambda >= 580.0 && lambda < 780.0) {
+              t = (lambda - 580.0) / (780.0 - 580.0);
+              rgb.r = 1.0;
+              if (t > 0.75) rgb.r = 1.0 - (t - 0.75) / 0.25;
+          } else if (lambda >= 380.0 && lambda < 440.0) {
+              rgb.r = (440.0 - lambda) / (440.0 - 380.0) * 0.3;
+          }
+          // green
+          if (lambda >= 490.0 && lambda < 580.0) {
+              t = (lambda - 490.0) / (580.0 - 490.0);
+              rgb.g = 1.0;
+              if (t < 0.2) rgb.g = t / 0.2;
+          } else if (lambda >= 580.0 && lambda < 645.0) {
+              rgb.g = 1.0 - (lambda - 580.0) / (645.0 - 580.0);
+          }
+          // blue
+          if (lambda >= 380.0 && lambda < 490.0) {
+              t = (lambda - 380.0) / (490.0 - 380.0);
+              rgb.b = 1.0;
+              if (t < 0.15) rgb.b = t / 0.15;
+              if (t > 0.7) rgb.b = 1.0 - (t - 0.7) / 0.3;
+          }
+          return rgb;
+      }
+
+      // Compute thin-film Fresnel reflectance (spectral -> RGB).
+      // filmThickness in nm, cosTheta = dot(h, view).
+      // Uses Airy summation for phase-dependent interference.
+      vec3 thinFilmFresnel(float cosTheta, float filmThickness, float n1, float n2) {
+          // angle inside film (Snell)
+          float sinTheta1 = sqrt(max(0.0, 1.0 - cosTheta * cosTheta));
+          float sinTheta2 = (n1 / n2) * sinTheta1;
+          float cosTheta2 = sqrt(max(0.0, 1.0 - sinTheta2 * sinTheta2));
+
+          // Fresnel reflectance at air-film interface
+          float rs = (n1 * cosTheta - n2 * cosTheta2) /
+                     (n1 * cosTheta + n2 * cosTheta2);
+          float R0 = rs * rs;
+
+          // Spectral sweep: sample visible wavelengths
+          vec3 col = vec3(0.0);
+          const int NUM_WAVES = 12;
+          for (int i = 0; i < NUM_WAVES; i++) {
+              float lambda = 380.0 + (400.0 / float(NUM_WAVES)) * (float(i) + 0.5);
+              // optical path difference
+              float opd = 2.0 * n2 * filmThickness * cosTheta2;
+              float phase = 2.0 * pi * opd / lambda + pi;
+              // constructive/destructive interference
+              float interference = 0.5 + 0.5 * cos(phase);
+              col += wavelengthToRGB(lambda) * interference;
+          }
+          col /= float(NUM_WAVES) * 0.35;
+
+          // Blend: at normal incidence show iridescence, at grazing angle go white
+          float schlick = pow(1.0 - cosTheta, 5.0);
+          // Base reflectance so it is never too dark
+          col = max(col, vec3(0.04));
+          col = mix(col, vec3(1.0), schlick * 0.5);
+          // Scale up so highlights stay punchy
+          col *= mix(0.7, 1.0, schlick);
+
+          return clamp(col, 0.0, 1.0);
+      }
+
+      // ─── BRDF (now returns vec3 for spectral Fresnel) ──────────
+
+      vec3 brdf(float alpha, vec3 view, vec3 light, mat3 base,
+                vec2 uv, mat2 uv_J) {
+          vec3 h_world = normalize(view + light);
+          vec3 h_local = transpose(base) * h_world;
+          float mouse = iMouse.x / iResolution.x;
+          if (mouse == 0.0) mouse = 0.7;
+          float D = ndf(h_local, alpha, microfacet_roughness, uv, uv_J,
+                        8e5 * pow(10.0, mouse * 6.0 - 2.0), pixel_filter_size);
+
+          // Thin-film iridescent Fresnel
+          float cosTheta = max(dot(h_world, light), 0.001);
+          // Film thickness varies with angle AND position for rich color variation
+          float filmThickness = 300.0 + 350.0 * (1.0 - cosTheta)
+                              + 80.0 * sin(uv.x * 25.0 + uv.y * 17.0);
+          vec3 F = thinFilmFresnel(cosTheta, filmThickness, 1.0, 1.5);
+
+          float G = G_GGX(base[2], h_world, light, view, alpha);
+
+          return D * F * G / (4.0 * dot(base[2], view) * dot(base[2], light));
+      }
+
+      // ─── Main image ────────────────────────────────────────────
+
+      void mainImage(out vec4 fragColor, in vec2 fragCoord) {
+          vec2 uv = (fragCoord / iResolution.xy - 0.5) *
+                    vec2(1.0, iResolution.y / iResolution.x);
+
+          vec3 col = vec3(0.02);
+
+          vec2 torus = vec2(1.0, 0.4);
+
+          float tilt = 0.8;
+          mat3 M = mat3(1.0, 0.0, 0.0,
+                        0.0, cos(tilt), sin(tilt),
+                        0.0, -sin(tilt), cos(tilt));
+
+          // ── Orbit camera ──
+          vec3 ro_orbit  = M * (2.5 * vec3(cos(iTime * 0.2), 0.0, -sin(iTime * 0.2)));
+          vec3 tgt_orbit = vec3(0.0);
+          vec3 up_orbit  = M[1];
+
+          // ── Flythrough camera (rides a pixie) ──
+          vec3 ro_fly  = ro_orbit;
+          vec3 tgt_fly = tgt_orbit;
+          vec3 up_fly  = vec3(0.0, 1.0, 0.0);
+
+          if (iCameraMode > 0) {
+              float cSpeeds[3];  cSpeeds[0] =  0.8; cSpeeds[1] = -0.6; cSpeeds[2] =  0.45;
+              float cPhases[3];  cPhases[0] = 0.0;  cPhases[1] = 2.094; cPhases[2] = 4.189;
+              float cRadii[3];   cRadii[0]  = 1.7;  cRadii[1]  = 1.9;  cRadii[2]  = 1.5;
+              float cHeights[3]; cHeights[0] = 0.35; cHeights[1] = -0.25; cHeights[2] = 0.6;
+              int ci = iCameraMode - 1;
+              vec3 pNow   = pixiePos(iTime,        cSpeeds[ci], cPhases[ci], cRadii[ci], cHeights[ci]);
+              vec3 pAhead  = pixiePos(iTime + 0.08, cSpeeds[ci], cPhases[ci], cRadii[ci], cHeights[ci]);
+              vec3 pBehind = pixiePos(iTime - 0.08, cSpeeds[ci], cPhases[ci], cRadii[ci], cHeights[ci]);
+              vec3 vel = normalize(pAhead - pBehind);
+              ro_fly  = pNow - vel * 0.18;
+              tgt_fly = pNow + vel * 0.6;
+          }
+
+          // ── Blend cameras ──
+          float tr = iTransition;
+          vec3 ro  = mix(ro_orbit, ro_fly, tr);
+          vec3 tgt = mix(tgt_orbit, tgt_fly, tr);
+          float fov = mix(0.4, 0.25, tr);
+
+          vec3 fwd    = normalize(tgt - ro);
+          vec3 up_raw = normalize(mix(up_orbit, up_fly, tr));
+          // Gram-Schmidt: remove component parallel to fwd
+          up_raw = up_raw - dot(up_raw, fwd) * fwd;
+          if (dot(up_raw, up_raw) < 1e-4)
+              up_raw = vec3(0.0, 0.0, 1.0) - dot(vec3(0.0, 0.0, 1.0), fwd) * fwd;
+          up_raw = normalize(up_raw);
+          vec3 right = normalize(cross(fwd, up_raw));
+          vec3 up    = cross(right, fwd);
+          mat3 lookat = mat3(right, up, fwd);
+
+          vec3 rd = normalize(lookat * vec3(uv, fov));
+
+          float t = iTorus(ro.xzy, rd.xzy, torus);
+          if (t > 0.0) {
+              vec3 pos = ro + rd * t;
+              vec2 texcoord = vec2(atan(pos.x, pos.z),
+                                   atan(pos.y, length(pos.xz) - torus.x))
+                              / (2.0 * pi) + 0.5;
+              vec2 uv2 = fract(texcoord);
+              mat3 base = torusFrame(pos, torus);
+
+              // Manual screen-space derivatives (Shadertoy dFdx/dFdy emulation)
+              // We compute the UV at neighboring pixels and take the difference,
+              // wrapping correctly across the fract() boundary to avoid seams.
+
+              vec2 fc1 = fragCoord + vec2(1.0, 0.0);
+              vec2 uv1x = (fc1 / iResolution.xy - 0.5) *
+                          vec2(1.0, iResolution.y / iResolution.x);
+              vec3 rd1x = normalize(lookat * vec3(uv1x, fov));
+              float t1x = iTorus(ro.xzy, rd1x.xzy, torus);
+              vec2 duvdx;
+              if (t1x > 0.0) {
+                  vec3 pos1x = ro + rd1x * t1x;
+                  vec2 tc1x  = vec2(atan(pos1x.x, pos1x.z),
+                                    atan(pos1x.y, length(pos1x.xz) - torus.x))
+                               / (2.0 * pi) + 0.5;
+                  duvdx = fract(tc1x) - uv2;
+                  // wrap differences to [-0.5, 0.5] to avoid seam
+                  duvdx = duvdx - round(duvdx);
+              } else {
+                  duvdx = vec2(0.0);
+              }
+
+              vec2 fc2 = fragCoord + vec2(0.0, 1.0);
+              vec2 uv1y = (fc2 / iResolution.xy - 0.5) *
+                          vec2(1.0, iResolution.y / iResolution.x);
+              vec3 rd1y = normalize(lookat * vec3(uv1y, fov));
+              float t1y = iTorus(ro.xzy, rd1y.xzy, torus);
+              vec2 duvdy;
+              if (t1y > 0.0) {
+                  vec3 pos1y = ro + rd1y * t1y;
+                  vec2 tc1y  = vec2(atan(pos1y.x, pos1y.z),
+                                    atan(pos1y.y, length(pos1y.xz) - torus.x))
+                               / (2.0 * pi) + 0.5;
+                  duvdy = fract(tc1y) - uv2;
+                  // wrap differences to [-0.5, 0.5] to avoid seam
+                  duvdy = duvdy - round(duvdy);
+              } else {
+                  duvdy = vec2(0.0);
+              }
+
+              mat2 uv_J = mat2(duvdx, duvdy);
+              uv_J = uv_ellipsoid(uv_J);
+
+              float mouse = iMouse.y / iResolution.y;
+              if (mouse == 0.0) mouse = 0.3;
+              float alpha = 0.2 + mouse * 0.8;
+
+              // ── Pixie lights ──
+              vec3 pixieColors[3];
+              pixieColors[0] = vec3(1.0, 0.75, 0.3);   // warm gold
+              pixieColors[1] = vec3(0.3, 0.65, 1.0);   // cool blue
+              pixieColors[2] = vec3(0.95, 0.35, 0.7);  // magenta
+
+              float pSpeeds[3];
+              pSpeeds[0] =  0.8;
+              pSpeeds[1] = -0.6;
+              pSpeeds[2] =  0.45;
+
+              float pPhases[3];
+              pPhases[0] = 0.0;
+              pPhases[1] = 2.094;
+              pPhases[2] = 4.189;
+
+              float pRadii[3];
+              pRadii[0] = 1.7;
+              pRadii[1] = 1.9;
+              pRadii[2] = 1.5;
+
+              float pHeights[3];
+              pHeights[0] =  0.35;
+              pHeights[1] = -0.25;
+              pHeights[2] =  0.6;
+
+              for (int i = 0; i < 3; i++) {
+                  vec3 pPos = pixiePos(iTime, pSpeeds[i], pPhases[i],
+                                       pRadii[i], pHeights[i]);
+                  vec3 light = normalize(pPos - pos);
+                  vec3 lcolor = pixieColors[i] * 5.0;
+                  vec3 backColor = lcolor * 0.06;
+
+                  float ndotl = dot(base[2], light);
+                  if (ndotl < 0.0) {
+                      ndotl = -ndotl;
+                      light = -light;
+                      lcolor = backColor;
+                  }
+                  // distance attenuation from pixie to surface
+                  float d2 = dot(pPos - pos, pPos - pos);
+                  float atten = 1.0 / (1.0 + d2 * 1.5);
+
+                  col += brdf(alpha, -rd, light, base, uv2, uv_J)
+                         * ndotl * lcolor * atten;
+              }
+          }
+
+          // ── Draw visible pixie sprites + dust trails ──
+          vec3 sprColors[3];
+          sprColors[0] = vec3(1.0, 0.85, 0.4);
+          sprColors[1] = vec3(0.4, 0.7, 1.0);
+          sprColors[2] = vec3(1.0, 0.45, 0.8);
+
+          float spd[3];
+          spd[0] =  0.8;
+          spd[1] = -0.6;
+          spd[2] =  0.45;
+
+          float ph[3];
+          ph[0] = 0.0;
+          ph[1] = 2.094;
+          ph[2] = 4.189;
+
+          float rad[3];
+          rad[0] = 1.7;
+          rad[1] = 1.9;
+          rad[2] = 1.5;
+
+          float ht[3];
+          ht[0] =  0.35;
+          ht[1] = -0.25;
+          ht[2] =  0.6;
+
+          for (int i = 0; i < 3; i++) {
+              vec3 pNow  = pixiePos(iTime,        spd[i], ph[i], rad[i], ht[i]);
+              vec3 pPrev = pixiePos(iTime - 0.15, spd[i], ph[i], rad[i], ht[i]);
+              // Skip glow if pixie center is occluded by the torus
+              float pDepth = dot(pNow - ro, rd);
+              if (t > 0.0 && pDepth > t) continue;
+              col += pixieGlow(ro, rd, pNow, sprColors[i], iTime);
+              col += pixieDust(ro, rd, pNow, pPrev, sprColors[i] * 0.5, iTime);
+          }
+
+          fragColor = vec4(col, 1.0);
+      }
+
+      // ─── Entry point ───────────────────────────────────────────
+
+      void main() {
+          mainImage(outColor, gl_FragCoord.xy);
+      }
+    `;
+
+    /* ── Compile helper ── */
+    function compile(type, src) {
+      const s = gl.createShader(type);
+      gl.shaderSource(s, src);
+      gl.compileShader(s);
+      if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+        console.error(gl.getShaderInfoLog(s));
+        throw gl.getShaderInfoLog(s);
+      }
+      return s;
+    }
+
+    const prog = gl.createProgram();
+    gl.attachShader(prog, compile(gl.VERTEX_SHADER, VS));
+    gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, FS));
+    gl.linkProgram(prog);
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS))
+      throw gl.getProgramInfoLog(prog);
+    gl.useProgram(prog);
+
+    /* ── Full-screen triangle ── */
+    const buf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    gl.bufferData(gl.ARRAY_BUFFER,
+      new Float32Array([-1,-1, 3,-1, -1,3]), gl.STATIC_DRAW);
+    const loc = gl.getAttribLocation(prog, 'a_pos');
+    gl.enableVertexAttribArray(loc);
+    gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+
+    /* ── Uniform locations ── */
+    const uRes   = gl.getUniformLocation(prog, 'iResolution');
+    const uTime  = gl.getUniformLocation(prog, 'iTime');
+    const uMouse = gl.getUniformLocation(prog, 'iMouse');
+    const uCam   = gl.getUniformLocation(prog, 'iCameraMode');
+    const uTrans = gl.getUniformLocation(prog, 'iTransition');
+
+    /* ── Mouse state ── */
+    let mouse = [0, 0, 0, 0];
+    let mouseDown = false;
+    canvas.addEventListener('mousedown', e => {
+      mouseDown = true;
+      mouse[2] = e.offsetX * devicePixelRatio;
+      mouse[3] = (canvas.clientHeight - e.offsetY) * devicePixelRatio;
+      mouse[0] = mouse[2];
+      mouse[1] = mouse[3];
+    });
+    canvas.addEventListener('mousemove', e => {
+      if (!mouseDown) return;
+      mouse[0] = e.offsetX * devicePixelRatio;
+      mouse[1] = (canvas.clientHeight - e.offsetY) * devicePixelRatio;
+    });
+    canvas.addEventListener('mouseup',   () => { mouseDown = false; });
+    canvas.addEventListener('mouseleave', () => { mouseDown = false; });
+
+    /* ── Camera mode state ── */
+    let cameraMode = 0;   // 0 = orbit, 1-3 = ride pixie
+    let transition = 0.0; // 0 = orbit, 1 = flythrough
+    let lastFrameTime = performance.now();
+    addEventListener('keydown', e => {
+      if (e.key === '1') cameraMode = 1;
+      else if (e.key === '2') cameraMode = 2;
+      else if (e.key === '3') cameraMode = 3;
+      else if (e.key === '0' || e.key === 'Escape') cameraMode = 0;
+      else if (e.key === 's' || e.key === 'S') {
+        canvas.toBlob(blob => {
+          const a = document.createElement('a');
+          a.href = URL.createObjectURL(blob);
+          a.download = 'glitter-' + Date.now() + '.png';
+          a.click();
+          URL.revokeObjectURL(a.href);
+        });
+      }
+    });
+
+    /* ── Resize ── */
+    function resize() {
+      const dpr = devicePixelRatio;
+      canvas.width  = canvas.clientWidth  * dpr;
+      canvas.height = canvas.clientHeight * dpr;
+      gl.viewport(0, 0, canvas.width, canvas.height);
+    }
+    addEventListener('resize', resize);
+    resize();
+
+    /* ── Render loop ── */
+    const t0 = performance.now();
+    (function frame() {
+      const now = performance.now();
+      const dt = (now - lastFrameTime) / 1000;
+      lastFrameTime = now;
+      const t = (now - t0) / 1000;
+
+      // Animate transition toward target (0 or 1) at ~1.25/sec
+      const target = cameraMode > 0 ? 1.0 : 0.0;
+      const rate = 1.25 * dt;
+      if (transition < target) transition = Math.min(transition + rate, target);
+      else if (transition > target) transition = Math.max(transition - rate, target);
+
+      gl.uniform3f(uRes, canvas.width, canvas.height, 1);
+      gl.uniform1f(uTime, t);
+      gl.uniform4f(uMouse, mouse[0], mouse[1], mouse[2], mouse[3]);
+      gl.uniform1i(uCam, cameraMode);
+      gl.uniform1f(uTrans, transition);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+      requestAnimationFrame(frame);
+    })();
+  </script>
+</body>
+</html>
